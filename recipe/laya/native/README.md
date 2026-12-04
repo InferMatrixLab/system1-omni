@@ -11,14 +11,37 @@ Laya 0.3.20 and TileLang 0.1.14. TileLang's host-stub ABI is checked
 by the exporter: incompatible generated layouts fail instead of guessing.
 Python is used for build/table export and measurement, not by native inference.
 
+For a fresh install, fetch the pinned checkpoint:
+
 ```sh
 hf download convaiinnovations/laya \
   --revision 55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851 --local-dir weights/laya
+```
+
+### ABI 1 to 2 migration
+
+Native Laya startup rejects an ABI 1 bundle with `unsupported CUDA bundle`:
+both `build-manifest.json` and `tables.json` must declare ABI 2. Reuse the
+existing pinned checkpoint if you already have it. From this checkout, build
+into a new directory: `build.sh` rebuilds `liblaya_cuda.so` and
+`build-manifest.json`, and `export_tables.py` regenerates the four rotary tables
+and checkpoint-bound `tables.json`. Run both steps; do not edit the ABI fields
+by hand or copy files from the old bundle.
+
+```sh
+# Use the existing pinned checkpoint directory if it is elsewhere.
 export LAYA_CHECKPOINT="$PWD/weights/laya"
-export LAYA_CUDA_BUNDLE="$PWD/weights/laya-cuda"
+export LAYA_CUDA_BUNDLE="$PWD/weights/laya-cuda-abi2"
 PYTHON=python3 src/backends/cuda/build.sh "$LAYA_CUDA_BUNDLE" 90
 python3 src/backends/cuda/tools/export_tables.py "$LAYA_CHECKPOINT" "$LAYA_CUDA_BUNDLE"
 cargo build --release --locked -p omni-laya --features serve
+```
+
+For an upgrade, restart the rebuilt worker with `LAYA_CUDA_BUNDLE` pointing to
+the new directory; keep the old worker and bundle together if you need to roll
+back. For a fresh install using the Rust frontend, also build it:
+
+```sh
 cargo build --release --locked -p omni-jev
 ```
 
@@ -86,20 +109,9 @@ hashes and actual loaded mappings. Run without Nsight; use profiler captures
 only to explain bottlenecks. Startup, first Graph construction and HTTP are
 outside its timing boundary. Response stability is not reference-model parity.
 
-To reconstruct the original GEMM configuration, copy the backend to an isolated
-directory and reverse the supplied exporter patch; keep the current checkout intact:
-
-```sh
-baseline_source=$(mktemp -d)
-mkdir -p "$baseline_source/src/backends"
-cp -R src/backends/cuda "$baseline_source/src/backends/cuda"
-git -C "$baseline_source" apply -R "$PWD/recipe/laya/native/optimized-export.patch"
-PYTHON=python3 "$baseline_source/src/backends/cuda/build.sh" "$PWD/weights/laya-cuda-original" 90
-cp "$LAYA_CUDA_BUNDLE"/rope_*.f32 "$LAYA_CUDA_BUNDLE/tables.json" weights/laya-cuda-original/
-python3 recipe/laya/native/benchmark.py --checkpoint "$LAYA_CHECKPOINT" \
-  --bundle weights/laya-cuda-original --original-rope --output /tmp/laya-original-1
-```
-
-Measure original→optimized→optimized→original, with unique output directories,
-the same CLI and inputs. Repeat in eager mode separately. Do not sum historical
-kernel gains or mix HTTP and CLI measurements. See [validation](VALIDATION.md).
+The reverse-patched GEMM baseline in [historical validation](VALIDATION.md)
+uses the ABI 1 exporter. The `optimized-export.patch` does not reverse-apply
+to the ABI 2 exporter. For that comparison, follow this recipe at
+`f1e674f2d324f5bb4e1ba2162551d0b633f20be0` in a separate checkout and keep its
+ABI 1 worker, library and tables together. The historical comparison is not an
+ABI 2 benchmark.

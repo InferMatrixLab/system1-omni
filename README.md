@@ -143,6 +143,12 @@ prefill implementation, the ModernBERT family structure crate, the Vela native
 profile crate and the Laya CUDA backend are Cargo workspace members.
 Each model and backend documents its implementation and process boundary.
 
+**Native Laya CUDA upgrade:** The shared Hopper bundle now requires ABI 2.
+If you deploy an ABI 1 bundle, [rebuild the library, regenerate the rotary
+tables, and rebuild the worker](recipe/laya/native/README.md#abi-1-to-2-migration)
+before switching the deployment. This does not affect Python workers or the
+separate Qwen CUDA library.
+
 ## Getting Started
 
 Follow [Your first decision on CPU](docs/getting-started.md)

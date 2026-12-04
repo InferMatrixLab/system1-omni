@@ -43,8 +43,11 @@ cargo test --locked -p omni-vela-encoder-native --features cuda -- --list
 
 The existing encoder executor opt-in is now selected with
 `cargo test --locked -p omni-vela-encoder-native --features cuda --test vela_executor`.
-It requires `VELA_NATIVE_CHECKPOINT` and `VELA_NATIVE_LIBRARY` and
-returns early when either is missing; an ordinary CPU run does not
-establish device execution. The inherited bundle and build gate remain
-Hopper-only (`sm_90a`); L20 (`sm_89`) execution is unsupported by this
-encoder backend. No native encoder HTTP worker is provided here.
+It requires `VELA_NATIVE_CHECKPOINT` and `VELA_NATIVE_LIBRARY`. Point
+`VELA_NATIVE_LIBRARY` at the ABI 2 `liblaya_cuda.so` produced by the
+[`build.sh` step in the Laya recipe](../../../../recipe/laya/native/README.md#abi-1-to-2-migration),
+not an ABI 1 library; the Laya rotary-table export is not needed for this
+encoder test. It returns early when either variable is missing; an ordinary
+CPU run does not establish device execution. The inherited bundle and build
+gate remain Hopper-only (`sm_90a`); L20 (`sm_89`) execution is unsupported by
+this encoder backend. No native encoder HTTP worker is provided here.
