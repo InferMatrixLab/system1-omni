@@ -139,8 +139,15 @@ repository root.
 | [`docs/`](docs/) | Project documentation and architecture assets. |
 
 The frontend, native runtime, the native workers, their shared Qwen3.5/3.8
-prefill implementation and the Laya CUDA backend are Cargo workspace members.
+prefill implementation, the ModernBERT family structure crate, the Vela native
+profile crate and the Laya CUDA backend are Cargo workspace members.
 Each model and backend documents its implementation and process boundary.
+
+**Native Laya CUDA upgrade:** The shared Hopper bundle now requires ABI 2.
+If you deploy an ABI 1 bundle, [rebuild the library, regenerate the rotary
+tables, and rebuild the worker](recipe/laya/native/README.md#abi-1-to-2-migration)
+before switching the deployment. This does not affect Python workers or the
+separate Qwen CUDA library.
 
 ## Getting Started
 
