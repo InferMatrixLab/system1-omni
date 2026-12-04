@@ -305,8 +305,8 @@ non-BMP characters before a span target while exercising all five kinds. An
 acceptance run must retain a positive span after the emoji; otherwise an empty
 span list cannot distinguish code-point offsets from UTF-8 bytes or UTF-16 code
 units. For every retained span, slicing the named field at `[start:end]` must
-produce its `text` for this explicit field-string target. CJK alone distinguishes bytes but does not distinguish UTF-16
-code units from code points.
+produce its `text` for this explicit field-string target. CJK alone distinguishes
+bytes but does not distinguish UTF-16 code units from code points.
 
 The final acceptance has separate gates:
 
@@ -330,18 +330,39 @@ The final acceptance has separate gates:
    native HTTP support or final answer parity.
 
 The hash-gated upstream contract checks are opt-in and do not execute a model
-forward. They cover invalid span/set and error precedence, named-field Unicode
-offsets with controlled head outputs, and the actual upstream 8,192-token
-assembly boundary, unprotected/protected cuts and schema-only overflow:
+forward. Use the complete 0.3B snapshot from
+[Install and prepare the artifacts](#install-and-prepare-the-artifacts),
+`vllm-sr/Vela-2.0-0.3B@d6f03aa9baca4f9017fa8f8e9c2764d3bed3f409`. The
+package gate still requires the weights file, but these tests do not load it.
+From the repository root, record the source SHA and run the coordinate-origin
+triad and the cross-part preparation regression:
+
+~~~sh
+git rev-parse HEAD
+VELA_CONTRACT_PACKAGE="$VELA_PKG" PYTHONPATH=src \
+  .venv/bin/python -m pytest tests/vela/test_runtime_contract.py -vv \
+  -k 'span_coordinate_origin or cross_part_span_list'
+~~~
+
+Expect four passes. In the controlled Unicode case, `prompt` and `request`
+share the `user` part. The same `张伟` span is `[2, 4)` for `over: "request"`
+and `[24, 26)` for both `over: ["request"]` and `over: "user"`, counting the
+field headers in the latter two. The separate cross-part case expects the
+pinned `TypeError` in preparation, not an HTTP response.
+
+Run the full module to also cover invalid span/set, error precedence, the
+upstream 8,192-token assembly boundary, unprotected/protected cuts, and
+schema-only overflow:
 
 ~~~sh
 VELA_CONTRACT_PACKAGE="$VELA_PKG" PYTHONPATH=src \
   .venv/bin/python -m pytest tests/vela/test_runtime_contract.py -q
 ~~~
 
-Without that environment variable these tests skip; ordinary CPU/workspace
-checks remain independent of weights. A successful rendering/assembly check is
-separate from the real CPU FP32 oracle and native precision/backend comparisons.
+Without that environment variable all 15 cases skip. For coordinate evidence,
+the ordinary CPU suite checks the frozen named-field oracle, not the live
+origin triad. A successful rendering/assembly check is separate from the real
+CPU FP32 oracle and native precision/backend comparisons.
 
 The small Unicode oracle under root `tests/vela/fixtures/` was exported from
 the pinned 0.3B CPU FP32 runtime, using Python 3.12.13, torch 2.11.0+cpu and the
@@ -374,10 +395,11 @@ existing reference and introduces no external behavior change:
   it is not a completed shared-contract decision.
 - Whether span consumers may use part-relative/list targets or the accepted
   contract should require a single named field. The response does not add a new
-  coordinate-origin field. Cross-part span lists are not qualified by these
-  fixtures: the pinned upstream preparation raises `TypeError` before a forward,
-  so their supported scope and client-error status need resolution. This PR does
-  not turn that failure into an accepted error contract.
+  coordinate-origin field. With `over: ["request", "source"]`, the opt-in
+  regression records that the pinned runtime maps to `['user', 'context']`
+  and raises `TypeError` in `_prep` before tokenization. Supported scope and
+  client-error status remain unresolved; the test asserts neither an HTTP
+  status nor an accepted error contract.
 - Whether the shared error envelope should replace Vela's reference `detail`
   list and other recorded transport differences. Keep current reference errors
   until a deliberate change is agreed and tested.

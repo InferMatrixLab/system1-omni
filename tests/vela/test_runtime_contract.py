@@ -76,7 +76,11 @@ def test_upstream_validation_and_error_precedence(pinned_runtime, state, questio
     assert error.value.detail()["loc"] == ["body", *location]
 
 
-@pytest.mark.parametrize("over,field_relative", [("request", True), (["request"], False), ("user", False)])
+@pytest.mark.parametrize(
+    "over,field_relative",
+    [("request", True), (["request"], False), ("user", False)],
+    ids=["field-string", "same-part-list", "part-name"],
+)
 def test_upstream_span_coordinate_origin_depends_on_over(pinned_runtime, over, field_relative):
     runtime, _ = pinned_runtime
     state = {"prompt": "前文🚀", "request": "😀 张伟 来自上海"}
@@ -89,6 +93,7 @@ def test_upstream_span_coordinate_origin_depends_on_over(pinned_runtime, over, f
 
     def predict(request, span_limits):
         assert request["parts"] == [{"type": "user", "text": prefix + state["request"]}]
+        assert request["questions"][0]["target_part"] == "user"
         expected_limits = {"pii": (len(prefix), len(prefix) + len(state["request"]))} if field_relative else {}
         assert span_limits == expected_limits
         return ({"answers": [{"id": "pii", "threshold": 0.5, "spans": [
@@ -109,6 +114,26 @@ def test_upstream_span_coordinate_origin_depends_on_over(pinned_runtime, over, f
     assert response["answers"]["pii"] == {"type": "noul", "noul": 0.95}
     assert response["thresholds"] == {"pii": 0.5}
     assert response["usage"] == {"input_tokens": 37, "output_tokens": 0}
+
+
+def test_upstream_cross_part_span_list_fails_in_preparation(pinned_runtime):
+    """Record a pinned implementation failure, not a supported API error."""
+    runtime, config = pinned_runtime
+    state = {"request": "张伟", "source": "Context"}
+    questions = {"pii": {"type": "span", "instructions": "Find names.",
+                         "criteria": {"PERSON": "a person"}, "over": ["request", "source"]}}
+    request, _ = runtime.system_one_to_predict(state, questions)
+    assert request["questions"][0]["target_part"] == ["user", "context"]
+
+    def reject_tokenization(_text):
+        pytest.fail("the cross-part list reached tokenization")
+
+    engine = runtime.Vela2.__new__(runtime.Vela2)
+    engine.mk = config["marker_ids"]
+    engine._ids_offs = reject_tokenization
+    with pytest.raises(TypeError, match=r"^unhashable type: 'list'$") as error:
+        runtime.system_one_response(engine, state, questions)
+    assert any(frame.name == "_prep" for frame in error.traceback)
 
 
 def assemble(runtime, config, segments, *, protected=(), shrink="user", instructions=1):
