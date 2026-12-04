@@ -14,7 +14,7 @@ of free disk and 24 GB of host RAM. It processes one source shard at a time.
 
 ```sh
 python3.12 -m venv .venv-kev
-.venv-kev/bin/pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+.venv-kev/bin/pip install 'torch==2.8.0+cu128' --index-url https://download.pytorch.org/whl/cu128
 .venv-kev/bin/pip install -r recipe/kev/requirements.txt huggingface-hub==1.33.0
 
 .venv-kev/bin/hf download Qwen/Qwen3.5-4B-Base \
@@ -46,8 +46,14 @@ attention at layers 3, 7, ..., 31 and all five GDN projections in other layers.
 
 ## CPU checks
 
+Use a separate CPU environment. This also pins the wheel suffix recorded in the
+committed head oracle, which the CUDA export environment cannot reproduce.
+
 ```sh
-.venv-kev/bin/python -m unittest discover -s tests/kev -p 'test_*.py' -v
+python3.12 -m venv .venv-kev-cpu
+.venv-kev-cpu/bin/pip install 'torch==2.8.0+cpu' --index-url https://download.pytorch.org/whl/cpu
+.venv-kev-cpu/bin/pip install -r recipe/kev/requirements.txt
+.venv-kev-cpu/bin/python -m unittest discover -s tests/kev -p 'test_*.py' -v
 cargo test --locked -p omni-kev-native -- --list
 cargo test --locked -p omni-kev-native
 KEV_HEAD="$PWD/weights/kev-native/head.safetensors" \
@@ -69,11 +75,9 @@ To regenerate the oracle using the official class rather than this implementatio
 ```sh
 git clone https://github.com/jaredpalmer/kev.git /tmp/kev-reference
 git -C /tmp/kev-reference checkout --detach 2074cc44256200bb37540103fa4572901faa10f3
-.venv-kev/bin/python tests/kev/generate_head_fixture.py \
+.venv-kev-cpu/bin/python tests/kev/generate_head_fixture.py \
   --reference-model /tmp/kev-reference/kev/model.py \
   --head weights/kev-adapter/head.pt --out /tmp/kev-head-reference.json
-# Exact provenance diff requires torch==2.8.0+cpu, as recorded in head.json.
-# Other wheel suffixes change metadata even if numerical values agree.
 diff -u tests/kev/data/head.json /tmp/kev-head-reference.json
 ```
 

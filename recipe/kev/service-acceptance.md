@@ -17,7 +17,7 @@ original projection components; the repaired SM120 path remains unverified.
 - Run the pinned `kev.serve.main` on CUDA with no `KEV_*` environment overrides:
   BF16 backbone, FP32 pointer head, merged LoRA, saved temperature
   `2.406050072164233`, SDPA, prefix cache and CUDA Graphs enabled by default.
-- The fixed environment has Torch 2.8.0, Transformers 5.17.0, PEFT 0.21.0,
+- The fixed environment has Torch 2.8.0+cu128, Transformers 5.17.0, PEFT 0.21.0,
   FastAPI 0.141.1, Starlette 1.6.0 and Uvicorn 0.53.0. Optional FLA and
   causal-conv1d are absent. Consequently the official default does not enable
   fused_qwen35. This qualifies that environment, not every optional-kernel setup.
