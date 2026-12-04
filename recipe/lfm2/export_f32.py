@@ -14,6 +14,7 @@ from safetensors import safe_open
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = ROOT / "src/models/lfm2/native/profile.json"
+WEIGHTS_SHA256 = PROFILE.with_name("weights.sha256")
 SOURCE = "model.safetensors"
 WEIGHTS = "weights.f32.safetensors"
 FORMAT = "omni-lfm2-f32-v1"
@@ -112,6 +113,8 @@ def verify(checkpoint, artifact, profile, files):
     expected = {WEIGHTS: identity(artifact / WEIGHTS)}
     expected.update({name: info for name, info in files.items() if name != SOURCE})
     require(manifest["files"] == expected, "artifact inventory mismatch")
+    require(expected[WEIGHTS]["sha256"] == WEIGHTS_SHA256.read_text(encoding="ascii").strip(),
+            "artifact differs from the pinned F32 weight hash")
     for name, info in expected.items():
         if name != WEIGHTS:
             require(identity(artifact / name) == info, f"changed checkpoint file: {name}")

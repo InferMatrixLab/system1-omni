@@ -33,8 +33,10 @@ cargo build --locked --release -p omni-lfm2-native
 
 Export widens BF16 bits into little-endian F32. An independent PyTorch CPU check
 compares every F32 bit and checks finiteness before publishing the directory.
-The manifest records the source profile and the byte size and SHA-256 of every
-artifact file. The original config and tokenizer files are copied byte for byte.
+Python verification and Rust inspection both require the checked-in F32
+weight SHA-256. The manifest records the source profile and the byte size and
+SHA-256 of every artifact file. The original config and tokenizer files are
+copied byte for byte.
 The config's BF16 dtype describes the source snapshot. The manifest and
 safetensors header describe the F32 package. The LM head aliases the input
 embedding tensor, with one physical copy. An interrupted export leaves a staging
@@ -90,6 +92,7 @@ scalar text and bounds JSON nesting at 512 levels.
 ~~~sh
 cargo test --locked -p omni-lfm2-native -- --list
 cargo test --locked -p omni-lfm2-native
+python -m unittest discover -s tests/lfm2 -p 'test_export_f32.py' -v
 LFM2_TOKENIZER_JSON="$ARTIFACT/tokenizer.json" LFM2_ARTIFACT_DIR="$ARTIFACT" \
   cargo test --release --locked -p omni-lfm2-native -- --ignored
 ~~~
