@@ -275,4 +275,4 @@ widens native support. Multi-part span targets remain an explicit native
 The F32 heads, scoring, backbone execution and an HTTP worker are not
 implemented. Checks: `cargo test -p omni-vela-native` (ordinary tests, no
 weights, no GPU; render parity opt-in with `VELA_NATIVE_BUNDLE`; see
-[recipe/vela/native.md](../../recipe/vela/native.md)).
+[recipe/vela/native.md](../../../recipe/vela/native.md)).
