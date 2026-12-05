@@ -1906,3 +1906,5 @@ mod batched_attention;
 
 #[path = "actual_row_gemm.rs"]
 mod actual_row_gemm;
+
+mod seeded_gdn;

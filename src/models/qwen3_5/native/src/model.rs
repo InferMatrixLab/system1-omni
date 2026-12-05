@@ -13,6 +13,9 @@
 //! once and every branch from the state after it (see `SharedPrompts`).
 
 mod matched;
+mod multimodal_batch;
+mod multimodal_shared;
+pub use multimodal_batch::MAX_MULTIMODAL_BATCH_TOKENS;
 mod window_graph;
 
 use std::collections::{HashMap, VecDeque};
@@ -724,13 +727,19 @@ enum WindowReadout {
     StateOnly,
 }
 
-/// A packed suffix batch uses one freshly captured prefix and original algorithm.
+/// A suffix batch consumes a captured prefix, or produces it in its leading sequence,
+/// while retaining the complete prompts' original GEMM algorithms.
 struct SuffixBatch<'a> {
     prefix: &'a PrefixState,
     ops: cuda::SharedSuffix,
     gemm: cuda::ReuseGemm,
     original_rows: usize,
+    seeded_gdn: Option<cuda::SeededGdnBatch>,
+    /// The leading sequence produces this layer's prefix before suffix mixing.
+    include_prefix: bool,
 }
+
+const MAX_SUFFIX_BATCH_ROWS: usize = 4096;
 
 /// Bound only the suffix work; oversized suffixes retain individual windows.
 fn suffix_segments(indices: &[usize], lengths: &[usize], prefix: usize) -> Vec<Vec<usize>> {
@@ -739,7 +748,7 @@ fn suffix_segments(indices: &[usize], lengths: &[usize], prefix: usize) -> Vec<V
     let mut tokens = 0;
     for &index in indices {
         let suffix = lengths[index] - prefix;
-        if !group.is_empty() && (group.len() == 16 || tokens + suffix > 4096) {
+        if !group.is_empty() && (group.len() == 16 || tokens + suffix > MAX_SUFFIX_BATCH_ROWS) {
             groups.push(std::mem::take(&mut group));
             tokens = 0;
         }
@@ -874,6 +883,7 @@ pub struct Model {
     fp32_gdn: Option<cuda::Fp32Gdn>,
     batched_gdn: Option<cuda::BatchedGdn>,
     packed_gemm: Option<cuda::PackedGemm>,
+    multimodal_packed: Option<cuda::PackedGemm>,
     /// Buffers for the largest packed token count so far; grows as needed.
     scratch: Option<Scratch>,
     /// The request and group prefix states of `forward_shared`; grow as needed.
@@ -890,6 +900,8 @@ pub struct Model {
     graph_stats: GraphStats,
     graphs: VecDeque<(Vec<usize>, cuda::Graph)>,
     mm_graphs: VecDeque<(Vec<usize>, cuda::Graph)>,
+    mm_batch_windows: VecDeque<multimodal_shared::Entry>,
+    mm_batch_prefix: Option<(usize, PrefixState)>,
     window_graphs: VecDeque<window_graph::Entry>,
     // The stream retires after every model allocation, including adapter resources.
     _stream_owner: ModelStream,
@@ -913,6 +925,8 @@ impl Drop for Model {
         let _ = cuda::synchronize(self.stream);
         self.graphs.clear();
         self.mm_graphs.clear();
+        self.mm_batch_windows.clear();
+        self.mm_batch_prefix = None;
         self.window_graphs.clear();
         self.scratch = None;
         self.shared = [None, None];
@@ -1057,6 +1071,7 @@ impl Model {
             fp32_gdn: None,
             batched_gdn: None,
             packed_gemm: None,
+            multimodal_packed: None,
             scratch: None,
             shared: [None, None],
             vocab_buffers: None,
@@ -1070,6 +1085,8 @@ impl Model {
             graphs: VecDeque::new(),
             _stream_owner: stream_owner,
             mm_graphs: VecDeque::new(),
+            mm_batch_windows: VecDeque::new(),
+            mm_batch_prefix: None,
             window_graphs: VecDeque::new(),
         };
         Ok(model)
@@ -1078,7 +1095,10 @@ impl Model {
     pub fn graph_stats(&self) -> GraphStats {
         GraphStats {
             enabled: self.graph_enabled,
-            cached_shapes: self.graphs.len() + self.mm_graphs.len() + self.window_graphs.len(),
+            cached_shapes: self.graphs.len()
+                + self.mm_graphs.len()
+                + self.window_graphs.len()
+                + self.mm_batch_windows.len(),
             ..self.graph_stats
         }
     }
@@ -1097,7 +1117,10 @@ impl Model {
     /// Select before the first forward; other model consumers retain separate GEMMs.
     pub fn enable_packed_projections(&mut self) -> Result<()> {
         ensure!(
-            self.scratch.is_none() && self.reference.is_none() && self.lora.is_none(),
+            self.scratch.is_none()
+                && self.reference.is_none()
+                && self.lora.is_none()
+                && self.multimodal_packed.is_none(),
             "select packed projections on a merged model before the first forward"
         );
         self.packed_gemm = Some(cuda::api().packed_gemm()?);
@@ -1319,8 +1342,21 @@ impl Model {
         y: usize,
         lengths: &[usize],
     ) -> Result<()> {
+        self.gemm_sequences_with(s, x, w, y, lengths, self.packed_gemm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_sequences_with(
+        &self,
+        s: &Scratch,
+        x: usize,
+        w: &Tensor,
+        y: usize,
+        lengths: &[usize],
+        packed: Option<cuda::PackedGemm>,
+    ) -> Result<()> {
         let (n, k) = (w.shape[0], w.shape[1]);
-        if let Some(packed) = self.packed_gemm
+        if let Some(packed) = packed
             && self.reference.is_none()
             && self.lora.is_none()
         {
@@ -1393,12 +1429,14 @@ impl Model {
             cuda::synchronize(self.stream)?;
             if !self.graphs.is_empty()
                 || !self.mm_graphs.is_empty()
+                || !self.mm_batch_windows.is_empty()
                 || !self.window_graphs.is_empty()
             {
                 self.graph_stats.invalidations += 1;
             }
             self.graphs.clear();
             self.mm_graphs.clear();
+            self.mm_batch_windows.clear();
             self.window_graphs.clear();
             self.scratch = None;
             self.scratch = Some(Scratch::new(
@@ -1863,6 +1901,8 @@ impl Model {
                                 ops: ops.unwrap(),
                                 gemm: reuse,
                                 original_rows: original_rows[indices[0]],
+                                seeded_gdn: None,
+                                include_prefix: false,
                             }),
                         )?;
                         let mut end = 0;
@@ -1997,6 +2037,7 @@ impl Model {
                 self.graph_enabled = false;
                 self.graphs.clear();
                 self.mm_graphs.clear();
+                self.mm_batch_windows.clear();
                 self.window_graphs.clear();
             }
         }
@@ -3217,6 +3258,20 @@ impl Model {
             None
         };
         let t: usize = lengths.iter().sum();
+        let fresh_prefix = suffix.is_some_and(|batch| batch.include_prefix);
+        let prefix_rows = suffix
+            .filter(|batch| batch.include_prefix)
+            .map_or(0, |batch| batch.prefix.len);
+        ensure!(
+            !fresh_prefix
+                || (custom_positions
+                    && !bidirectional
+                    && prefix_rows >= 64
+                    && prefix_rows.is_multiple_of(64)
+                    && (2..=17).contains(&lengths.len())
+                    && lengths[0] == prefix_rows),
+            "invalid combined prefix/suffix layout"
+        );
         let mut start = 0;
         let sequences: Vec<(usize, i32)> = lengths
             .iter()
@@ -3267,6 +3322,9 @@ impl Model {
                             "packed suffix projection",
                         )
                     }
+                } else if custom_positions && lengths.len() > 1 && self.multimodal_packed.is_some()
+                {
+                    self.gemm_sequences_with(s, x, weight, y, lengths, self.multimodal_packed)
                 } else if let Some(group) = group {
                     if let Some(rows) = original_rows {
                         self.gemm_sequences(s, x, weight, y, rows)
@@ -3294,6 +3352,7 @@ impl Model {
             && suffix.is_none()
             && tree.is_none()
             && !bidirectional
+            && !custom_positions
             && (2..=16).contains(&lengths.len())
         {
             cuda::api().batched_attention()
@@ -3347,9 +3406,19 @@ impl Model {
                         let b = z + vd * BF16;
                         let a = b + hv * BF16;
                         unsafe {
+                            if fresh_prefix {
+                                cuda::copy_dd(
+                                    suffix.unwrap().prefix.buffers.conv_tail[linear_index].at(0),
+                                    p(s.gdn_in + (prefix_rows - 3) * w.gdn_in * BF16),
+                                    3 * w.gdn_in * BF16,
+                                    st,
+                                )?;
+                            }
                             for &(offset, length) in &sequences {
                                 check(
-                                    if let Some(suffix) = suffix {
+                                    if let Some(suffix) =
+                                        suffix.filter(|batch| !batch.include_prefix || offset != 0)
+                                    {
                                         (suffix.ops.conv)(
                                             p(s.gdn_in + offset * w.gdn_in * BF16),
                                             suffix.prefix.buffers.conv_tail[linear_index].at(0),
@@ -3396,17 +3465,41 @@ impl Model {
                                 "gdn gates",
                             )?;
                             if let Some(suffix) = suffix {
-                                for &(offset, length) in &sequences {
+                                if fresh_prefix {
                                     check(
                                         (cuda::api().cs1_gdn_prefill_x)(
-                                            p(s.lq + offset * kd * BF16),
-                                            p(s.lk + offset * kd * BF16),
-                                            p(s.lv + offset * vd * BF16),
-                                            p(s.g + offset * hv * F32).cast(),
-                                            p(s.beta + offset * hv * BF16),
-                                            p(s.lo + offset * vd * BF16),
+                                            p(s.lq),
+                                            p(s.lk),
+                                            p(s.lv),
+                                            p(s.g).cast(),
+                                            p(s.beta),
+                                            p(s.lo),
                                             p(s.workspace).cast(),
-                                            length,
+                                            prefix_rows as i32,
+                                            hv as i32,
+                                            cfg.lin_k_heads as i32,
+                                            (cfg.lin_k_dim as f32).powf(-0.5),
+                                            std::ptr::null(),
+                                            suffix.prefix.buffers.gdn_state[linear_index].at(0),
+                                            st,
+                                        ),
+                                        "current-layer prefix GDN",
+                                    )?;
+                                }
+                                let suffix_lengths = &lengths[usize::from(fresh_prefix)..];
+                                if let Some(seeded) = suffix.seeded_gdn {
+                                    check(
+                                        seeded(
+                                            p(s.lq + prefix_rows * kd * BF16),
+                                            p(s.lk + prefix_rows * kd * BF16),
+                                            p(s.lv + prefix_rows * vd * BF16),
+                                            p(s.g + prefix_rows * hv * F32).cast(),
+                                            p(s.beta + prefix_rows * hv * BF16),
+                                            p(s.lo + prefix_rows * vd * BF16),
+                                            p(s.workspace).cast(),
+                                            s.workspace_bytes,
+                                            suffix_lengths.as_ptr(),
+                                            suffix_lengths.len(),
                                             hv as i32,
                                             cfg.lin_k_heads as i32,
                                             (cfg.lin_k_dim as f32).powf(-0.5),
@@ -3414,8 +3507,31 @@ impl Model {
                                             std::ptr::null_mut(),
                                             st,
                                         ),
-                                        "suffix GDN prefill",
+                                        "seeded suffix GDN batch",
                                     )?;
+                                } else {
+                                    for &(offset, length) in &sequences[usize::from(fresh_prefix)..]
+                                    {
+                                        check(
+                                            (cuda::api().cs1_gdn_prefill_x)(
+                                                p(s.lq + offset * kd * BF16),
+                                                p(s.lk + offset * kd * BF16),
+                                                p(s.lv + offset * vd * BF16),
+                                                p(s.g + offset * hv * F32).cast(),
+                                                p(s.beta + offset * hv * BF16),
+                                                p(s.lo + offset * vd * BF16),
+                                                p(s.workspace).cast(),
+                                                length,
+                                                hv as i32,
+                                                cfg.lin_k_heads as i32,
+                                                (cfg.lin_k_dim as f32).powf(-0.5),
+                                                suffix.prefix.buffers.gdn_state[linear_index].at(0),
+                                                std::ptr::null_mut(),
+                                                st,
+                                            ),
+                                            "suffix GDN prefill",
+                                        )?;
+                                    }
                                 }
                             } else if let Some(gdn) = &self.batched_gdn
                                 && (2..=16).contains(&lengths.len())
@@ -3524,8 +3640,18 @@ impl Model {
                                         ld,
                                         fa.q_norm.ptr,
                                         fa.k_norm.ptr,
-                                        p(cos),
-                                        p(sin),
+                                        p(cos
+                                            + if custom_positions {
+                                                offset * cfg.rotary_half * BF16
+                                            } else {
+                                                0
+                                            }),
+                                        p(sin
+                                            + if custom_positions {
+                                                offset * cfg.rotary_half * BF16
+                                            } else {
+                                                0
+                                            }),
                                         p(s.aq + offset * cfg.heads * cfg.head_dim * BF16),
                                         p(s.agate + offset * cfg.heads * cfg.head_dim * BF16),
                                         p(s.ak + offset * cfg.kv_heads * cfg.head_dim * BF16),
@@ -3539,6 +3665,25 @@ impl Model {
                                     ),
                                     "attention prep",
                                 )?;
+                                if fresh_prefix && offset == 0 {
+                                    let state = &suffix.unwrap().prefix.buffers;
+                                    let bytes = prefix_rows * cfg.kv_heads * cfg.head_dim * BF16;
+                                    cuda::copy_dd(
+                                        state.attn_kv[attention_index].0.at(0),
+                                        p(s.ak),
+                                        bytes,
+                                        st,
+                                    )?;
+                                    cuda::copy2d(
+                                        state.attn_kv[attention_index].1.at(0),
+                                        cfg.kv_heads * cfg.head_dim * BF16,
+                                        p(v),
+                                        w.attn_in * BF16,
+                                        cfg.kv_heads * cfg.head_dim * BF16,
+                                        prefix_rows,
+                                        st,
+                                    )?;
+                                }
                                 // Every preparation writes disjoint rows. A single
                                 // attention launch below waits for all of them.
                                 if attention_batch.is_some() {
@@ -3546,7 +3691,9 @@ impl Model {
                                 }
                                 let scale = (cfg.head_dim as f32).powf(-0.5);
                                 check(
-                                    if let Some(suffix) = suffix {
+                                    if let Some(suffix) =
+                                        suffix.filter(|batch| !batch.include_prefix || offset != 0)
+                                    {
                                         (suffix.ops.attention)(
                                             p(s.aq + offset * cfg.heads * cfg.head_dim * BF16),
                                             p(s.ak + offset * cfg.kv_heads * cfg.head_dim * BF16),

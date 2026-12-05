@@ -75,3 +75,19 @@ fn device_row_subviews_check_extent_offset_and_only_scan_selected_rows() {
         (api().cs1_stream_destroy)(stream);
     }
 }
+
+#[test]
+fn same_shape_resident_slices_compare_their_first_byte() {
+    // No CUDA allocation or access: only the logical addresses are compared.
+    let buffer = DeviceBuffer {
+        ptr: std::ptr::null_mut(),
+        bytes: 16,
+        device: 0,
+    };
+    let whole = buffer.bf16_matrix(2, 4).unwrap();
+    let first = whole.slice_rows(0..1).unwrap().unwrap();
+    let second = whole.slice_rows(1..2).unwrap().unwrap();
+    let second_alias = whole.slice_rows(1..2).unwrap().unwrap();
+    assert!(!first.same_storage(&second));
+    assert!(second.same_storage(&second_alias));
+}
