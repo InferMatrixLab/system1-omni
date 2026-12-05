@@ -164,6 +164,30 @@ fn repeated_device_features_still_validate_a_late_distinct_allocation_and_recove
             "{error:#}"
         );
     }
+    // Same allocation and shape, but different starting addresses: validating
+    // the first row must not suppress validation of the following NaN row.
+    let paired = cuda::DeviceBuffer::new(bytes.len() * 2).unwrap();
+    // SAFETY: the two uploads cover nonoverlapping rows of the allocated buffer.
+    unsafe {
+        cuda::upload(paired.at(0), &bytes, model.stream).unwrap();
+        cuda::upload(paired.at(bytes.len()), &bad_bytes, model.stream).unwrap();
+    }
+    model.synchronize().unwrap();
+    let paired = paired.bf16_matrix(2, hidden).unwrap();
+    let valid_slice = paired.slice_rows(0..1).unwrap().unwrap();
+    let invalid_slice = paired.slice_rows(1..2).unwrap().unwrap();
+    let error = model
+        .forward_multimodal_device_batch(&[
+            make(valid_slice),
+            make(valid_slice),
+            make(invalid_slice),
+        ])
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("non-finite image embedding"),
+        "{error:#}"
+    );
+
     // SAFETY: the failed consumer drained; this producer allocation is reusable.
     unsafe { cuda::upload(second.at(0), &bytes, model.stream).unwrap() };
     model.synchronize().unwrap();

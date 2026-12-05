@@ -461,7 +461,7 @@ impl Model {
                 self.mm_batch_windows.push_back(Entry { key, graph });
             }
             Err(error) => {
-                self.cache_graph(&[], true, Err(error))?;
+                self.cache_graph(&[], true, 0, Err(error))?;
             }
         }
         Ok(())
@@ -490,6 +490,7 @@ impl Model {
             None,
             self.gemm,
             Some((reuse, reference)),
+            WindowReadout::Hidden,
         )?;
         if self.graph_enabled {
             self.synchronize()?;
@@ -503,6 +504,7 @@ impl Model {
                     None,
                     self.gemm,
                     Some((reuse, reference)),
+                    WindowReadout::Hidden,
                 )
             });
             self.remember_multimodal_pass(key, captured)?;
@@ -561,6 +563,7 @@ impl Model {
                     Some(state),
                     self.gemm,
                     Some((reuse, reference)),
+                    WindowReadout::Hidden,
                 )
             }
         };

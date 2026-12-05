@@ -661,9 +661,9 @@ __global__ void __launch_bounds__(THREADS) gdn_batch_prep(
                        v + offset * H * V, g + offset * H, beta + offset * H,
                        sequence.ws, sequence.tokens, H, HK, scale, (sequence.tokens + C - 1) / C);
 }
-__global__ void __launch_bounds__(ST_THREADS) gdn_batch_state(Batch batch) {
+__global__ void __launch_bounds__(ST_THREADS) gdn_batch_state(Batch batch, const float* state) {
     const auto sequence = batch.sequences[blockIdx.z];
-    gdn_chunk_state_body(sequence.ws, (sequence.tokens + C - 1) / C, nullptr, nullptr);
+    gdn_chunk_state_body(sequence.ws, (sequence.tokens + C - 1) / C, state, nullptr);
 }
 // Every sequence reads the same immutable FP32 prefix; final states are disjoint.
 __global__ void __launch_bounds__(ST_THREADS) gdn_batch_seeded_state(
@@ -820,7 +820,7 @@ static int gdn_batch_run(const void* q, const void* k, const void* v, const floa
         return e;
     }();
     if (configured != cudaSuccess) return configured;
-    if (initial_state) {
+    if (final_states) {
         static const cudaError_t seeded_configured = cudaFuncSetAttribute(
             gdn_batch_seeded_state, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM2_BYTES);
         if (seeded_configured != cudaSuccess) return seeded_configured;
@@ -829,11 +829,11 @@ static int gdn_batch_run(const void* q, const void* k, const void* v, const floa
     gdn_batch_prep<<<dim3(chunks, H, count), THREADS, SMEM1_BYTES, st>>>(
         static_cast<const bf16*>(q), static_cast<const bf16*>(k), static_cast<const bf16*>(v), g,
         static_cast<const bf16*>(beta), batch, H, HK, scale);
-    if (initial_state) {
+    if (final_states) {
         gdn_batch_seeded_state<<<dim3(H, V / BVS, count), ST_THREADS, SMEM2_BYTES, st>>>(
             batch, static_cast<const float*>(initial_state), static_cast<float*>(final_states), H);
     } else {
-        gdn_batch_state<<<dim3(H, V / BVS, count), ST_THREADS, SMEM2_BYTES, st>>>(batch);
+        gdn_batch_state<<<dim3(H, V / BVS, count), ST_THREADS, SMEM2_BYTES, st>>>(batch, static_cast<const float*>(initial_state));
     }
     gdn_batch_out<<<dim3(chunks, H, count), OUT_THREADS, SMEM3_BYTES, st>>>(batch, static_cast<bf16*>(o), H);
     return cudaGetLastError();
@@ -853,6 +853,14 @@ int cs1_gdn_prefill_seeded_batch(const void* q, const void* k, const void* v, co
     if (!initial_state) return cudaErrorInvalidValue;
     return gdn_batch_run(q, k, v, g, beta, o, workspace, workspace_bytes,
                          lengths, count, H, HK, scale, initial_state, final_states, stream);
+}
+
+int cs1_gdn_prefill_batch_shared(const void* q, const void* k, const void* v, const float* g,
+                         const void* beta, void* o, float* workspace, size_t workspace_bytes,
+                         const size_t* lengths, size_t count, int H, int HK, float scale,
+                         const void* state, void* stream) {
+    return gdn_batch_run(q, k, v, g, beta, o, workspace, workspace_bytes,
+                         lengths, count, H, HK, scale, state, nullptr, stream);
 }
 
 }  // extern "C"

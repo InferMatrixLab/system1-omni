@@ -227,7 +227,7 @@ impl Model {
                 cuda::synchronize(self.stream)?;
                 let captured =
                     cuda::Graph::capture(self.stream, || self.run(s, &lengths, true, false));
-                self.cache_graph(&lengths, true, captured)?;
+                self.cache_graph(&lengths, true, t, captured)?;
             }
         } else {
             self.run(s, &lengths, true, false)?;

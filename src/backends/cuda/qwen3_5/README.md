@@ -26,6 +26,48 @@ missing. Rebuild this library before starting that worker. This tree does not
 claim that the causal specialization's SASS is bit-identical to the previous
 build; GPU revalidation of Cua-S1 and Open-Jev was not run with this change.
 
+On sm_89 and sm_120 the full pass (causal or bidirectional) and 128-aligned
+causal prefix windows of at least 640 query rows use a 128-query, 256-thread
+block instead of 64 queries and 128 threads: eight warps per SM instead of four,
+one K/V read per 128 queries, and byte-identical results. Measured through
+`cs1_attention_gated` (24/4 heads, head dim 256), old -> new: L20 0.986 -> 0.900
+ms at 2,048 rows and 12.03 -> 10.44 at 8,192; RTX 5060 Laptop 1.048 -> 0.828 at
+640 and 87.17 -> 71.54 at 8,192. `compute-sanitizer` reported no errors on
+either device. The shared-memory opt-in is applied per device. `H200`/sm_90, the
+shared prefix kernel and end-to-end serving are unverified, so the wider block is
+limited to the two measured capabilities. Protocol and results:
+[benchmarks/attention-wide](../../../../benchmarks/attention-wide/README.md).
+
+## Full-row prefix-bidirectional baseline
+
+`Model::forward_prompt_prefix_bidirectional(ids, state_tokens)` executes one
+complete, unpadded text row with `0 < state_tokens < ids.len()`. The state
+queries attend only to the complete state; the question queries attend to the
+state and their own complete question. GDN remains causal. The caller supplies
+the exact semantic split: no 64-token rounding and no prefix continuation.
+
+The optional additive ABI-9 symbol
+`cs1_attention_gated_prefix_bidirectional` composes existing bidirectional
+launches on the caller's stream: a complete-row pass followed by a state-only
+pass that overwrites the state outputs before the next layer. It does extra
+state work and makes no acceleration claim. Existing attention templates and
+causal entry points are unchanged. Inputs and output must be disjoint, with
+the complete BF16 row/stride geometry in `ops.h`.
+
+The Rust entry is eager and merged; it rejects Graph, LoRA and reference
+numerics. Call `require_prompt_prefix_bidirectional` during adapter load before
+readiness. An old ABI-9 library still loads for existing callers and returns
+an actionable rebuild error when the new capability is requested. Rebuild the
+CUDA library to opt in. This primitive does not add a D3 worker, FP32 answer
+head, media path, state-once reuse or batching. Full-model reference parity
+requires a separate model-specific acceptance campaign.
+
+[Root regression instructions](../../../../tests/qwen3_5/README.md#prefix-bidirectional-full-row-baseline)
+cover the independent dense FP64 mask, two-layer state isolation and a tiny
+Transformers hybrid model with two full-attention layers and causal GDN.
+
+## Existing numerical profiles
+
 HF Qwen3.5 folders store `linear_attn.A_log` and `linear_attn.norm.weight` as
 FP32. The shared loader rounds those two suffixes to BF16 at upload because the
 kernels consume BF16. Other non-BF16 language tensors still fail. That rounding
